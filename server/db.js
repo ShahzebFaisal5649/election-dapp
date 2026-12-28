@@ -1,6 +1,9 @@
 // Postgres access. Production uses DATABASE_URL; local development and tests
 // use PGlite (Postgres compiled to WebAssembly), so nothing has to be installed.
+import { qualify } from './qualify.js';
+
 const SCHEMA = `
+create schema if not exists ballot;
 create table if not exists users(
   id text primary key, email text not null unique, name text not null,
   password text not null, created_at timestamptz not null default now());
@@ -42,12 +45,12 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
       ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: true },
     });
     db = {
-      query: async (sql, params) => (await pool.query(sql, params)).rows,
+      query: async (sql, params) => (await pool.query(qualify(sql), params)).rows,
       async tx(fn) {
         const client = await pool.connect();
         try {
           await client.query('begin');
-          const out = await fn(async (sql, params) => (await client.query(sql, params)).rows);
+          const out = await fn(async (sql, params) => (await client.query(qualify(sql), params)).rows);
           await client.query('commit');
           return out;
         } catch (error) {
@@ -66,12 +69,12 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
     const { PGlite } = await import(name);
     const lite = new PGlite(dataDir);
     db = {
-      query: async (sql, params) => (await lite.query(sql, params)).rows,
-      tx: (fn) => lite.transaction((t) => fn(async (sql, params) => (await t.query(sql, params)).rows)),
+      query: async (sql, params) => (await lite.query(qualify(sql), params)).rows,
+      tx: (fn) => lite.transaction((t) => fn(async (sql, params) => (await t.query(qualify(sql), params)).rows)),
       exec: (sql) => lite.exec(sql),
       close: () => lite.close(),
     };
   }
-  await db.exec(SCHEMA);
+  await db.exec(qualify(SCHEMA));
   return db;
 }
