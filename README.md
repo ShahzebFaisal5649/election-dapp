@@ -1,77 +1,69 @@
-# Election DApp
+# Ballotline (election-dapp)
 
-A decentralized voting application built on Ethereum blockchain using Solidity smart contracts.
+Elections for boards, clubs, committees and classrooms. The voting rules live in
+[`contracts/Election.sol`](contracts/Election.sol); the web app and API run that
+contract.
 
-## 📋 Overview
+## What it does
 
-This DApp (Decentralized Application) allows users to participate in transparent and tamper-proof elections on the blockchain. It demonstrates the implementation of a voting system using smart contracts, ensuring immutability and transparency.
+- Accounts, organiser and voter roles, single-use invitation links.
+- One ballot per seat, a register frozen at opening, a sealed tally until close.
+- A receipt for every ballot, a hash-chained ledger, and in-browser replay of the
+  whole election from the Verify page.
+- A contract workbench that runs `Election.sol` in the browser, no wallet needed.
 
-## 🚀 Features
+## How it works
 
-- **Blockchain-based voting**: Votes are recorded on the Ethereum blockchain
-- **Transparent results**: All votes are publicly verifiable
-- **Immutable records**: Once cast, votes cannot be altered
-- **Smart contract powered**: Election logic handled by Solidity contracts
+The API executes the compiled contract in an in-process EVM
+(`@ethereumjs/evm`) and stores each accepted call in Postgres. Replaying the
+ledger rebuilds the state. **This is not a public blockchain**: you trust the
+operator of the database, and receipts and replay are how changes are detected.
 
-## 🛠️ Tech Stack
+## Run it
 
-- **Solidity**: Smart contract development
-- **Truffle**: Development framework
-- **Web3.js**: Blockchain interaction
-- **HTML/CSS/JavaScript**: Frontend interface
-- **Ganache**: Local blockchain for testing
-
-## 📦 Installation
-
-1. Clone the repository:
-```bash
-git clone https://github.com/ShahzebFaisal5649/election-dapp.git
-cd election-dapp
-```
-
-2. Install dependencies:
 ```bash
 npm install
+npm run dev          # http://localhost:4900
 ```
 
-3. Start Ganache (local blockchain)
+Without `DATABASE_URL` the dev server keeps data in `.pgdata/` using PGlite.
 
-4. Compile smart contracts:
+## Deploy the web app (Vercel)
+
+Set `DATABASE_URL` to a Postgres connection string. Tables are created on first
+use. Without it the public pages and contract workbench work, and sign-up reports
+that no database is connected.
+
+## Deploy the contract to a chain
+
 ```bash
-truffle compile
+npx hardhat node                        # local chain
+npm run deploy -- --network localhost
 ```
 
-5. Deploy contracts:
+For a public network, add it to `hardhat.config.cjs` and supply the key through
+an environment variable. Never commit keys. The web app does not connect to
+wallets or public networks.
+
+## Test and build
+
 ```bash
-truffle migrate
+npm test             # contract tests (Hardhat) and API tests (PGlite)
+npm run build        # recompile the contract and rebuild web/js/*.bundle.js
 ```
 
-6. Run the application:
-```bash
-npm run dev
-```
+The bundles and `lib/election-artifact.js` are committed; rebuild them after
+changing the contract, `server/engine.js` or `src/scenes.js`.
 
-## 📝 Usage
+## Security notes and limits
 
-1. Connect MetaMask to your local Ganache network
-2. Import accounts from Ganache into MetaMask
-3. Open the application in your browser
-4. Cast your vote for a candidate
-5. View real-time election results
+- Ballots are pseudonymous, **not secret**. The published ledger shows which
+  address chose which candidate; the database links addresses to accounts.
+- The organiser issues invitations and could claim an unused seat. The register
+  shows which account holds each seat.
+- No protection against coercion or vote buying. Not for public office.
+- The contract has tests but no independent audit.
 
-## 📄 License
+## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 👤 Author
-
-**Shahzeb Faisal**
-- GitHub: [@ShahzebFaisal5649](https://github.com/ShahzebFaisal5649)
-
-## 🤝 Contributing
-
-Contributions, issues, and feature requests are welcome!
-
----
-
-⭐ Star this repository if you find it helpful!
+MIT

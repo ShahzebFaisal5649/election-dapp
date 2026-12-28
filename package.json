@@ -1,18 +1,36 @@
 {
-  "name": "pet-shop",
+  "name": "ballotline",
   "version": "1.0.0",
-  "description": "",
-  "main": "truffle.js",
-  "directories": {
-    "test": "test"
+  "private": true,
+  "description": "Elections with rules enforced by a Solidity contract",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
   },
   "scripts": {
-    "dev": "lite-server",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "node scripts/dev-server.js",
+    "compile": "hardhat compile && node scripts/export-artifact.js",
+    "bundle": "node scripts/bundle.js",
+    "build": "npm run compile && npm run bundle",
+    "test": "npm run compile && npm run test:contract && npm run test:api",
+    "test:contract": "hardhat test",
+    "test:api": "node --test test/api.test.mjs",
+    "deploy": "hardhat run scripts/deploy.cjs"
   },
-  "author": "",
-  "license": "ISC",
+  "dependencies": {
+    "@ethereumjs/evm": "^10.2.0",
+    "@ethereumjs/util": "^10.2.0",
+    "ethers": "^6.18.0",
+    "pg": "^8.23.1"
+  },
   "devDependencies": {
-    "lite-server": "^2.3.0"
+    "@electric-sql/pglite": "^0.6.4",
+    "@nomicfoundation/hardhat-ethers": "^3.1.4",
+    "@nomicfoundation/hardhat-network-helpers": "^1.1.2",
+    "chai": "^4.5.0",
+    "esbuild": "^0.28.2",
+    "hardhat": "^2.30.0",
+    "three": "0.180.0"
   }
 }

@@ -1,0 +1,77 @@
+// Postgres access. Production uses DATABASE_URL; local development and tests
+// use PGlite (Postgres compiled to WebAssembly), so nothing has to be installed.
+const SCHEMA = `
+create table if not exists users(
+  id text primary key, email text not null unique, name text not null,
+  password text not null, created_at timestamptz not null default now());
+create table if not exists sessions(
+  token_hash text primary key, user_id text not null references users(id) on delete cascade,
+  expires_at timestamptz not null);
+create table if not exists elections(
+  id text primary key, owner_id text not null references users(id) on delete cascade,
+  title text not null, description text not null default '', duration_seconds int not null,
+  admin_address text not null, opened_at bigint, closes_at bigint, closed_at bigint,
+  created_at timestamptz not null default now());
+create table if not exists candidates(
+  id text primary key, election_id text not null references elections(id) on delete cascade,
+  position int not null, name text not null, statement text not null default '');
+create table if not exists voters(
+  id text primary key, election_id text not null references elections(id) on delete cascade,
+  label text not null, address text not null, invite_hash text not null unique,
+  user_id text references users(id) on delete set null, claimed_at timestamptz,
+  unique(election_id, user_id));
+create table if not exists ledger(
+  election_id text not null references elections(id) on delete cascade,
+  seq int not null, sender text not null, method text not null, args text not null,
+  time bigint not null, prev text not null, hash text not null,
+  primary key(election_id, seq));
+create table if not exists notices(
+  id serial primary key, user_id text not null references users(id) on delete cascade,
+  election_id text references elections(id) on delete cascade, text text not null,
+  is_read boolean not null default false, created_at timestamptz not null default now());
+create table if not exists rate_limits(key text primary key, hits int not null, resets_at bigint not null);
+`;
+
+export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } = {}) {
+  let db;
+  if (url) {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({
+      connectionString: url,
+      max: 3,
+      ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: true },
+    });
+    db = {
+      query: async (sql, params) => (await pool.query(sql, params)).rows,
+      async tx(fn) {
+        const client = await pool.connect();
+        try {
+          await client.query('begin');
+          const out = await fn(async (sql, params) => (await client.query(sql, params)).rows);
+          await client.query('commit');
+          return out;
+        } catch (error) {
+          await client.query('rollback');
+          throw error;
+        } finally {
+          client.release();
+        }
+      },
+      exec: (sql) => pool.query(sql),
+      close: () => pool.end(),
+    };
+  } else {
+    // Indirect specifier so the dev-only package is not traced into the deployment.
+    const name = '@electric-sql/pglite';
+    const { PGlite } = await import(name);
+    const lite = new PGlite(dataDir);
+    db = {
+      query: async (sql, params) => (await lite.query(sql, params)).rows,
+      tx: (fn) => lite.transaction((t) => fn(async (sql, params) => (await t.query(sql, params)).rows)),
+      exec: (sql) => lite.exec(sql),
+      close: () => lite.close(),
+    };
+  }
+  await db.exec(SCHEMA);
+  return db;
+}
