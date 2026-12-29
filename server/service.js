@@ -32,6 +32,9 @@ const CONTRACT_MESSAGES = {
 
 const id = (bytes = 9) => randomBytes(bytes).toString('base64url');
 const newAddress = () => '0x' + randomBytes(20).toString('hex');
+const ABSTAIN = 'Abstain';
+const MAX_SEATS = 200;
+const maskEmail = (e) => e.replace(/^(.)[^@]*(@.*)$/, '$1***$2');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -50,6 +53,11 @@ const email = (value) => {
 const password = (value) => {
   if (typeof value !== 'string' || value.length < 10 || value.length > 200) fail(400, 'Passwords need at least 10 characters.');
   return value;
+};
+const quorum = (value) => {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 100) fail(400, 'Quorum is a whole percentage from 0 to 100.');
+  return n;
 };
 const duration = (value) => {
   const n = Number(value);
@@ -98,8 +106,8 @@ export function createService(db) {
   const notify = (userId, electionId, message) =>
     db.query('insert into notices(user_id, election_id, text) values($1, $2, $3)', [userId, electionId, message]);
 
-  const ledgerRows = async (electionId) =>
-    (await db.query('select seq, sender, method, args, time, prev, hash from ledger where election_id = $1 order by seq', [electionId]))
+  const ledgerRows = async (electionId, q = db.query) =>
+    (await q('select seq, sender, method, args, time, prev, hash from ledger where election_id = $1 order by seq', [electionId]))
       .map((r) => ({ ...r, time: Number(r.time), args: JSON.parse(r.args) }));
 
   async function chainFor(electionId, entries) {
@@ -112,37 +120,42 @@ export function createService(db) {
     return chain;
   }
 
-  // Apply calls to the contract, then store them. A rejected call stores nothing;
-  // a concurrent writer makes the insert collide, and we retry on fresh state.
-  async function transact(electionId, calls, after) {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const entries = await ledgerRows(electionId);
-      const added = [];
-      try {
-        let chain = entries.length ? await chainFor(electionId, entries) : null;
-        chains.delete(electionId); // the cached state is about to move ahead of the database
-        for (const call of calls) {
-          const entry = nextEntry(electionId, added.at(-1) ?? entries.at(-1), call.sender, call.method, call.args, now());
-          if (!chain) chain = await replay(electionId, [entry]);
-          else await chain.send(entry.sender, entry.method, entry.args, entry.time);
-          added.push(entry);
-        }
-        await db.tx(async (q) => {
-          for (const e of added) {
-            await q('insert into ledger(election_id, seq, sender, method, args, time, prev, hash) values($1,$2,$3,$4,$5,$6,$7,$8)',
-              [electionId, e.seq, e.sender, e.method, JSON.stringify(e.args), e.time, e.prev, e.hash]);
-          }
-          if (after) await after(q, added);
-        });
-        chains.set(electionId, { head: added.at(-1).hash, length: entries.length + added.length, chain });
-        return added;
-      } catch (error) {
-        chains.delete(electionId);
-        if (error instanceof ContractError) fail(409, CONTRACT_MESSAGES[error.code] ?? 'The contract rejected that action.');
-        if (error.code !== '23505') throw error;
-      }
+  const audit = (q, electionId, actor, action, detail = '') =>
+    q('insert into audit(election_id, actor, action, detail) values($1,$2,$3,$4)', [electionId, actor, action, detail]);
+
+  // Every change to a running election goes through one row lock, so two requests
+  // can never act on the same stale state. Only `q` may be used inside `fn`.
+  async function locked(electionId, fn) {
+    try {
+      return await db.tx(async (q) => {
+        const [election] = await q('select * from elections where id = $1 for update', [electionId]);
+        if (!election) fail(404, 'Election not found.');
+        return fn(q, election);
+      });
+    } catch (error) {
+      chains.delete(electionId);
+      if (error instanceof ContractError) fail(409, CONTRACT_MESSAGES[error.code] ?? 'The contract rejected that action.');
+      throw error;
     }
-    fail(409, 'The ledger is busy. Try again.');
+  }
+
+  // Run calls on the contract and append them to the ledger, inside a locked transaction.
+  async function apply(q, electionId, calls) {
+    const entries = await ledgerRows(electionId, q);
+    let chain = entries.length ? await chainFor(electionId, entries) : null;
+    chains.delete(electionId); // the cached state is about to move ahead of the database
+    const added = [];
+    for (const call of calls) {
+      const entry = nextEntry(electionId, added.at(-1) ?? entries.at(-1), call.sender, call.method, call.args, call.time);
+      if (!chain) chain = await replay(electionId, [entry]);
+      else await chain.send(entry.sender, entry.method, entry.args, entry.time);
+      added.push(entry);
+    }
+    for (const e of added) {
+      await q('insert into ledger(election_id, seq, sender, method, args, time, prev, hash) values($1,$2,$3,$4,$5,$6,$7,$8)',
+        [electionId, e.seq, e.sender, e.method, JSON.stringify(e.args), e.time, e.prev, e.hash]);
+    }
+    return added;
   }
 
   const phaseOf = (e) => {
@@ -150,8 +163,84 @@ export function createService(db) {
     return e.closed_at || now() >= Number(e.closes_at) ? 'closed' : 'voting';
   };
 
-  async function load(electionId, user) {
+  /** Freeze the ballot and register and start voting at `at` (seconds). */
+  async function openAt(q, election, at, actor) {
+    const eid = election.id;
+    const candidates = await q('select name from candidates where election_id = $1 order by position', [eid]);
+    const seats = await q('select user_id from voters where election_id = $1', [eid]);
+    if (candidates.length < 2) fail(409, CONTRACT_MESSAGES.NeedTwoCandidates);
+    if (!seats.length) fail(409, CONTRACT_MESSAGES.NoVoters);
+    const sender = election.admin_address;
+    const names = [...candidates.map((c) => c.name), ...(election.abstain ? [ABSTAIN] : [])];
+    // Ballot papers get their own random addresses, one per seat and tied to none.
+    const papers = seats.map(newAddress).sort();
+    for (const address of papers) await q('insert into ballots(election_id, address) values($1, $2)', [eid, address]);
+    await apply(q, eid, [
+      { sender, method: 'constructor', args: [election.title] },
+      ...names.map((n) => ({ sender, method: 'addCandidate', args: [n] })),
+      { sender, method: 'registerVoters', args: [papers] },
+      { sender, method: 'open', args: [election.duration_seconds] },
+    ].map((c) => ({ ...c, time: at })));
+    await q('update elections set opened_at = $2, closes_at = $3, secret = true, scheduled_at = null where id = $1', [eid, at, at + election.duration_seconds]);
+    await audit(q, eid, actor, 'Voting opened', `${seats.length} seats, register frozen`);
+    for (const s of seats) {
+      if (s.user_id) await q('insert into notices(user_id, election_id, text) values($1, $2, $3)', [s.user_id, eid, `Voting is open: ${election.title}`]);
+    }
+  }
+
+  // There is no background worker: a due schedule takes effect on the next request
+  // that touches the election, backdated to the scheduled second.
+  async function openDue(electionId) {
+    try {
+      await locked(electionId, async (q, election) => {
+        if (election.opened_at || !election.scheduled_at || Number(election.scheduled_at) > now()) return;
+        await openAt(q, election, Number(election.scheduled_at), 'Schedule');
+      });
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 409) throw error;
+      // The ballot was made incomplete after scheduling: cancel and tell the organiser.
+      await locked(electionId, async (q, election) => {
+        if (!election.scheduled_at) return;
+        await q('update elections set scheduled_at = null where id = $1', [electionId]);
+        await audit(q, electionId, 'Schedule', 'Scheduled opening cancelled', error.message);
+        await q('insert into notices(user_id, election_id, text) values($1, $2, $3)', [election.owner_id, electionId, `${election.title} did not open as scheduled. ${error.message}`]);
+      });
+    }
+  }
+
+  /**
+   * Count a closed secret ballot: run the papers through the contract in address
+   * order, which has nothing to do with the order they were cast in.
+   */
+  async function count(q, election, at) {
+    const papers = await q('select address, choice from ballots where election_id = $1 and choice is not null order by address', [election.id]);
+    if (papers.length) await apply(q, election.id, papers.map((p) => ({ sender: p.address, method: 'vote', args: [p.choice], time: at })));
+    await q('update elections set finalised = true where id = $1', [election.id]);
+  }
+
+  async function settle(election) {
+    if (election.scheduled_at && !election.opened_at && Number(election.scheduled_at) <= now()) {
+      await openDue(election.id);
+      election = await one('select * from elections where id = $1', [election.id]);
+    }
+    if (election.secret && !election.finalised && phaseOf(election) === 'closed') {
+      await locked(election.id, async (q, fresh) => {
+        if (fresh.finalised) return;
+        await count(q, fresh, Number(fresh.closes_at) - 1);
+        await audit(q, fresh.id, 'Contract', 'Voting closed at the deadline', 'Ballots counted');
+      });
+      election = await one('select * from elections where id = $1', [election.id]);
+    }
+    return election;
+  }
+
+  async function find(electionId) {
     const election = await one('select * from elections where id = $1', [electionId]);
+    return election ? settle(election) : null;
+  }
+
+  async function load(electionId, user) {
+    const election = await find(electionId);
     const seat = election && await one('select * from voters where election_id = $1 and user_id = $2', [electionId, user.id]);
     const owner = election?.owner_id === user.id;
     if (!election || (!owner && !seat)) fail(404, 'Election not found.');
@@ -163,54 +252,89 @@ export function createService(db) {
     if (draft && found.election.opened_at) fail(409, 'The ballot is locked once voting has opened.');
     return found;
   }
+  /** Owner-only change to a draft, holding the lock so it cannot race an opening. */
+  async function draft(electionId, user, fn) {
+    await owned(electionId, user, { draft: true });
+    return locked(electionId, async (q, election) => {
+      if (election.opened_at) fail(409, 'The ballot is locked once voting has opened.');
+      return fn(q, election);
+    });
+  }
+
+  // Elections opened by the first release recorded ballots straight into the ledger.
+  const legacyVoted = (entries) => new Set(entries.filter((e) => e.method === 'vote').map((e) => e.sender));
+
+  /** Winners, abstentions and quorum from a final tally. */
+  async function outcome(election, entries) {
+    const state = await (await chainFor(election.id, entries)).state(Math.max(now(), Number(election.closes_at)));
+    const tally = state.candidates.map((c) => c.votes);
+    const names = state.candidates.map((c) => c.name);
+    const abstained = election.abstain ? tally.pop() : 0;
+    if (election.abstain) names.pop();
+    const best = Math.max(0, ...tally);
+    const quorumMet = state.ballots * 100 >= election.quorum * state.registered;
+    return {
+      names, tally, abstained, quorum: election.quorum, quorumMet,
+      winners: best && quorumMet ? tally.flatMap((v, i) => (v === best ? [i] : [])) : [],
+      ballots: state.ballots, registered: state.registered,
+    };
+  }
 
   async function view(electionId, user) {
     const { election, seat, owner } = await load(electionId, user);
     const phase = phaseOf(election);
-    const candidates = await db.query('select id, name, statement, position from candidates where election_id = $1 order by position', [electionId]);
+    const candidates = await db.query('select id, name, statement from candidates where election_id = $1 order by position', [electionId]);
     const roster = await db.query(
-      `select v.id, v.label, v.address, v.claimed_at, u.name as claimed_by, u.email as claimed_email
+      `select v.id, v.label, v.address, v.email, v.voted, v.user_id, u.name as claimed_by, u.email as claimed_email
        from voters v left join users u on u.id = v.user_id where v.election_id = $1 order by v.label, v.id`, [electionId]);
-    const entries = await ledgerRows(electionId);
-    const voted = new Set(entries.filter((e) => e.method === 'vote').map((e) => e.sender));
+    const entries = election.opened_at && (!election.secret || phase === 'closed') ? await ledgerRows(electionId) : [];
+    const old = election.opened_at && !election.secret ? legacyVoted(entries) : null;
+    const hasVoted = (v) => (old ? old.has(v.address) : v.voted);
     const out = {
       id: election.id,
       title: election.title,
       description: election.description,
       durationSeconds: election.duration_seconds,
+      quorum: election.quorum,
+      abstain: election.abstain,
+      // A draft becomes a secret ballot when it opens.
+      secret: !election.opened_at || election.secret,
+      scheduledAt: election.scheduled_at ? Number(election.scheduled_at) : null,
       phase,
       opensAt: election.opened_at ? Number(election.opened_at) : null,
       closesAt: election.closes_at ? Number(election.closes_at) : null,
       role: owner ? 'organiser' : 'voter',
       registered: roster.length,
-      ballots: voted.size,
-      candidates: candidates.map(({ id: cid, name, statement }) => ({ id: cid, name, statement })),
-      you: seat ? { seat: seat.label, hasVoted: voted.has(seat.address), receipt: entries.find((e) => e.method === 'vote' && e.sender === seat.address)?.hash ?? null } : null,
+      claimed: roster.filter((v) => v.user_id).length,
+      ballots: roster.filter(hasVoted).length,
+      candidates,
+      you: seat ? {
+        seat: seat.label, hasVoted: hasVoted(seat),
+        // A secret ballot's receipt is shown once when cast and never linked to the account.
+        receipt: old ? entries.find((e) => e.method === 'vote' && e.sender === seat.address)?.hash ?? null : null,
+      } : null,
       results: null,
     };
     if (owner) {
-      out.voters = roster.map((v) => ({ id: v.id, label: v.label, claimedBy: v.claimed_by, claimedEmail: v.claimed_email, hasVoted: voted.has(v.address) }));
+      out.voters = roster.map((v) => ({ id: v.id, label: v.label, email: v.email, claimedBy: v.claimed_by, claimedEmail: v.claimed_email, hasVoted: hasVoted(v) }));
     }
     // Tallies stay sealed until the contract reports the election closed.
-    if (phase === 'closed') {
-      const chain = await chainFor(electionId, entries);
-      const state = await chain.state(Math.max(now(), Number(election.closes_at)));
-      out.results = { tally: state.candidates.map((c) => c.votes), winners: state.winners };
-    }
+    if (phase === 'closed') out.results = await outcome(election, entries);
     return out;
   }
 
-  async function addSeat(q, electionId, label) {
+  async function addSeat(q, electionId, label, mail = null) {
     const code = id(12);
     const seatId = id();
-    await q('insert into voters(id, election_id, label, address, invite_hash) values($1,$2,$3,$4,$5)', [seatId, electionId, label, newAddress(), sha(code)]);
-    return { id: seatId, label, code };
+    await q('insert into voters(id, election_id, label, address, invite_hash, email) values($1,$2,$3,$4,$5,$6)', [seatId, electionId, label, newAddress(), sha(code), mail]);
+    return { id: seatId, label, email: mail, code };
   }
 
-  async function insertElection(user, { title, description, durationSeconds }) {
+  async function insertElection(q, user, fields) {
     const eid = id();
-    await db.query('insert into elections(id, owner_id, title, description, duration_seconds, admin_address) values($1,$2,$3,$4,$5,$6)',
-      [eid, user.id, title, description, durationSeconds, newAddress()]);
+    await q('insert into elections(id, owner_id, title, description, duration_seconds, admin_address, quorum, abstain) values($1,$2,$3,$4,$5,$6,$7,$8)',
+      [eid, user.id, fields.title, fields.description, fields.durationSeconds, newAddress(), fields.quorum ?? 0, !!fields.abstain]);
+    await audit(q, eid, user.name, 'Election created', fields.title);
     return eid;
   }
 
@@ -272,21 +396,30 @@ export function createService(db) {
     },
 
     async list(user) {
+      const due = await db.query(
+        `select e.* from elections e
+         where (e.owner_id = $1 or exists(select 1 from voters v where v.election_id = e.id and v.user_id = $1))
+           and ((e.opened_at is null and e.scheduled_at <= $2) or (e.secret and not e.finalised and (e.closed_at is not null or e.closes_at <= $2)))`,
+        [user.id, now()]);
+      for (const e of due) await settle(e);
       const rows = await db.query(
         `select e.*, (e.owner_id = $1) as is_owner,
            (select count(*)::int from voters v where v.election_id = e.id) as registered,
-           (select count(*)::int from ledger l where l.election_id = e.id and l.method = 'vote') as ballots,
            (select count(*)::int from candidates c where c.election_id = e.id) as candidate_count,
-           (select count(*)::int from ledger l join voters v on v.election_id = e.id and v.address = l.sender
-              where l.election_id = e.id and l.method = 'vote' and v.user_id = $1) as my_ballots
+           case when e.secret then (select count(*)::int from voters v where v.election_id = e.id and v.voted)
+             else (select count(*)::int from ledger l where l.election_id = e.id and l.method = 'vote') end as ballots,
+           exists(select 1 from voters v where v.election_id = e.id and v.user_id = $1) as seated,
+           case when e.secret then exists(select 1 from voters v where v.election_id = e.id and v.user_id = $1 and v.voted)
+             else exists(select 1 from ledger l join voters v on v.election_id = e.id and v.address = l.sender
+               where l.election_id = e.id and l.method = 'vote' and v.user_id = $1) end as i_voted
          from elections e
          where e.owner_id = $1 or exists(select 1 from voters v where v.election_id = e.id and v.user_id = $1)
          order by e.created_at desc`, [user.id]);
-      const seats = new Set((await db.query('select election_id from voters where user_id = $1', [user.id])).map((r) => r.election_id));
       return rows.map((e) => ({
         id: e.id, title: e.title, phase: phaseOf(e), role: e.is_owner ? 'organiser' : 'voter',
+        opensAt: e.opened_at ? Number(e.opened_at) : null, scheduledAt: e.scheduled_at ? Number(e.scheduled_at) : null,
         closesAt: e.closes_at ? Number(e.closes_at) : null, registered: e.registered, ballots: e.ballots,
-        candidates: e.candidate_count, awaitingYourVote: seats.has(e.id) && e.my_ballots === 0 && phaseOf(e) === 'voting',
+        candidates: e.candidate_count, awaitingYourVote: e.seated && !e.i_voted && phaseOf(e) === 'voting',
       }));
     },
 
@@ -294,40 +427,52 @@ export function createService(db) {
 
     async create(user, body) {
       await limit(`create:${user.id}`, 30, 3600);
-      const eid = await insertElection(user, {
+      const fields = {
         title: text(body.title, 'Title', 120),
         description: body.description ? text(body.description, 'Description', 2000) : '',
         durationSeconds: duration(body.durationSeconds ?? 86400),
-      });
-      return { id: eid };
+        quorum: quorum(body.quorum ?? 0),
+        abstain: body.abstain === true,
+      };
+      return { id: await db.tx((q) => insertElection(q, user, fields)) };
     },
 
     async createExample(user) {
       await limit(`create:${user.id}`, 30, 3600);
-      const eid = await insertElection(user, {
-        title: 'Residents committee chair',
-        description: 'Example election. Rename or delete anything here.',
-        durationSeconds: 3600,
-      });
       const people = [
         ['Amara Okafor', 'Publish the maintenance budget every quarter.'],
         ['Daniel Reyes', 'Fix the courtyard lighting before winter.'],
         ['Mei Tanaka', 'A shared calendar for repairs and room bookings.'],
       ];
-      for (const [i, [name, statement]] of people.entries()) {
-        await db.query('insert into candidates(id, election_id, position, name, statement) values($1,$2,$3,$4,$5)', [id(), eid, i, name, statement]);
-      }
-      return { id: eid };
+      return {
+        id: await db.tx(async (q) => {
+          const eid = await insertElection(q, user, {
+            title: 'Residents committee chair', description: 'Example election. Rename or delete anything here.', durationSeconds: 3600, abstain: true,
+          });
+          for (const [i, [name, statement]] of people.entries()) {
+            await q('insert into candidates(id, election_id, position, name, statement) values($1,$2,$3,$4,$5)', [id(), eid, i, name, statement]);
+          }
+          return eid;
+        }),
+      };
     },
 
     async edit(user, eid, body) {
-      const { election } = await owned(eid, user, { draft: true });
-      await db.query('update elections set title = $2, description = $3, duration_seconds = $4 where id = $1', [
-        eid,
-        body.title === undefined ? election.title : text(body.title, 'Title', 120),
-        body.description === undefined ? election.description : (body.description ? text(body.description, 'Description', 2000) : ''),
-        body.durationSeconds === undefined ? election.duration_seconds : duration(body.durationSeconds),
-      ]);
+      await draft(eid, user, async (q, e) => {
+        const next = {
+          title: body.title === undefined ? e.title : text(body.title, 'Title', 120),
+          description: body.description === undefined ? e.description : (body.description ? text(body.description, 'Description', 2000) : ''),
+          seconds: body.durationSeconds === undefined ? e.duration_seconds : duration(body.durationSeconds),
+          quorum: body.quorum === undefined ? e.quorum : quorum(body.quorum),
+          abstain: body.abstain === undefined ? e.abstain : body.abstain === true,
+        };
+        if (next.abstain && (await q('select 1 from candidates where election_id = $1 and lower(name) = $2', [eid, ABSTAIN.toLowerCase()])).length) {
+          fail(409, 'Remove the candidate called Abstain before offering abstention.');
+        }
+        await q('update elections set title = $2, description = $3, duration_seconds = $4, quorum = $5, abstain = $6 where id = $1',
+          [eid, next.title, next.description, next.seconds, next.quorum, next.abstain]);
+        await audit(q, eid, user.name, 'Settings changed', `quorum ${next.quorum}%, abstention ${next.abstain ? 'offered' : 'not offered'}`);
+      });
       return view(eid, user);
     },
 
@@ -342,83 +487,192 @@ export function createService(db) {
       await owned(eid, user, { draft: true });
       const name = text(body.name, 'Candidate name', 80);
       if (Buffer.byteLength(name) > 80) fail(400, 'Candidate name is too long.');
-      const existing = await db.query('select name, position from candidates where election_id = $1', [eid]);
-      if (existing.length >= 20) fail(409, CONTRACT_MESSAGES.TooManyCandidates);
-      if (existing.some((c) => c.name === name)) fail(409, CONTRACT_MESSAGES.DuplicateCandidate);
-      await db.query('insert into candidates(id, election_id, position, name, statement) values($1,$2,$3,$4,$5)', [
-        id(), eid, Math.max(-1, ...existing.map((c) => c.position)) + 1, name,
-        body.statement ? text(body.statement, 'Statement', 400) : '',
-      ]);
+      const statement = body.statement ? text(body.statement, 'Statement', 400) : '';
+      await draft(eid, user, async (q, e) => {
+        const existing = await q('select name, position from candidates where election_id = $1', [eid]);
+        // The abstain option takes one of the contract's twenty places.
+        if (existing.length >= (e.abstain ? 19 : 20)) fail(409, CONTRACT_MESSAGES.TooManyCandidates);
+        if (existing.some((c) => c.name === name)) fail(409, CONTRACT_MESSAGES.DuplicateCandidate);
+        if (e.abstain && name.toLowerCase() === ABSTAIN.toLowerCase()) fail(409, 'Abstain is already on the ballot.');
+        await q('insert into candidates(id, election_id, position, name, statement) values($1,$2,$3,$4,$5)',
+          [id(), eid, Math.max(-1, ...existing.map((c) => c.position)) + 1, name, statement]);
+        await audit(q, eid, user.name, 'Candidate added', name);
+      });
       return view(eid, user);
     },
 
     async removeCandidate(user, eid, candidateId) {
-      await owned(eid, user, { draft: true });
-      await db.query('delete from candidates where id = $1 and election_id = $2', [candidateId, eid]);
+      await draft(eid, user, async (q) => {
+        const [gone] = await q('delete from candidates where id = $1 and election_id = $2 returning name', [candidateId, eid]);
+        if (gone) await audit(q, eid, user.name, 'Candidate removed', gone.name);
+      });
       return view(eid, user);
     },
 
     async addVoters(user, eid, body) {
       await owned(eid, user, { draft: true });
-      const names = Array.isArray(body.names) ? body.names.filter((n) => typeof n === 'string' && n.trim()) : [];
-      if (!names.length) fail(400, 'Enter at least one voter name.');
-      const { n } = await one('select count(*)::int as n from voters where election_id = $1', [eid]);
-      if (n + names.length > 200) fail(409, 'An election can register at most 200 voters.');
-      const invites = [];
-      for (const name of names) invites.push(await addSeat(db.query, eid, text(name, 'Voter name', 80)));
+      const list = Array.isArray(body.voters) ? body.voters
+        : (Array.isArray(body.names) ? body.names.filter((n) => typeof n === 'string' && n.trim()).map((name) => ({ name })) : []);
+      if (!list.length) fail(400, 'Enter at least one voter name.');
+      if (list.length > MAX_SEATS) fail(409, `An election can register at most ${MAX_SEATS} voters.`);
+      // Check the whole list before writing any of it.
+      const seen = new Set();
+      const clean = list.map((v, i) => {
+        const at = `Row ${i + 1}: `;
+        const name = text(v?.name, `${at}voter name`, 80);
+        const mail = v.email ? email(v.email) : null;
+        if (mail && seen.has(mail)) fail(409, `${at}${mail} is listed twice.`);
+        if (mail) seen.add(mail);
+        return { name, mail };
+      });
+      const invites = await draft(eid, user, async (q) => {
+        const existing = await q('select email from voters where election_id = $1', [eid]);
+        if (existing.length + clean.length > MAX_SEATS) fail(409, `An election can register at most ${MAX_SEATS} voters.`);
+        const taken = clean.find((c) => c.mail && existing.some((x) => x.email === c.mail));
+        if (taken) fail(409, `${taken.mail} already has a seat.`);
+        const out = [];
+        for (const c of clean) out.push(await addSeat(q, eid, c.name, c.mail));
+        await audit(q, eid, user.name, 'Seats issued', `${out.length} added, ${out.filter((s) => s.email).length} locked to an email`);
+        return out;
+      });
       return { invites, election: await view(eid, user) };
     },
 
     async addSelf(user, eid) {
-      const { seat } = await owned(eid, user, { draft: true });
-      if (seat) fail(409, 'You are already on the register.');
-      const added = await addSeat(db.query, eid, user.name);
-      await db.query('update voters set user_id = $2, claimed_at = now() where id = $1', [added.id, user.id]);
+      await draft(eid, user, async (q) => {
+        const seats = await q('select user_id, email from voters where election_id = $1', [eid]);
+        if (seats.some((s) => s.user_id === user.id)) fail(409, 'You are already on the register.');
+        if (seats.some((s) => s.email === user.email)) fail(409, 'A seat is already addressed to your email. Use its invitation link.');
+        if (seats.length >= MAX_SEATS) fail(409, `An election can register at most ${MAX_SEATS} voters.`);
+        const added = await addSeat(q, eid, user.name, user.email);
+        await q('update voters set user_id = $2, claimed_at = now() where id = $1', [added.id, user.id]);
+        await audit(q, eid, user.name, 'Organiser took a seat', user.name);
+      });
       return view(eid, user);
     },
 
     async removeVoter(user, eid, voterId) {
-      await owned(eid, user, { draft: true });
-      await db.query('delete from voters where id = $1 and election_id = $2', [voterId, eid]);
+      await draft(eid, user, async (q) => {
+        const [gone] = await q('delete from voters where id = $1 and election_id = $2 returning label', [voterId, eid]);
+        if (gone) await audit(q, eid, user.name, 'Seat removed', gone.label);
+      });
       return view(eid, user);
     },
 
     async reissue(user, eid, voterId) {
       await owned(eid, user);
       const code = id(12);
-      const row = await one('update voters set invite_hash = $3 where id = $1 and election_id = $2 and user_id is null returning label', [voterId, eid, sha(code)]);
-      if (!row) fail(409, 'That seat has already been claimed.');
-      return { id: voterId, label: row.label, code };
+      return locked(eid, async (q) => {
+        // A seat that has voted stays used, whoever holds its link.
+        const [row] = await q('update voters set invite_hash = $3 where id = $1 and election_id = $2 and user_id is null and not voted returning label, email', [voterId, eid, sha(code)]);
+        if (!row) fail(409, 'That seat has already been used.');
+        await audit(q, eid, user.name, 'Invitation link replaced', row.label);
+        return { id: voterId, label: row.label, email: row.email, code };
+      });
+    },
+
+    /** New links for every unclaimed seat, for a fresh mail-out or printed slips. */
+    async reissueAll(user, eid) {
+      await owned(eid, user);
+      const invites = await locked(eid, async (q) => {
+        const seats = await q('select id, label, email from voters where election_id = $1 and user_id is null and not voted order by label, id', [eid]);
+        if (!seats.length) fail(409, 'Every seat has already been claimed.');
+        const out = [];
+        for (const seat of seats) {
+          const code = id(12);
+          await q('update voters set invite_hash = $2 where id = $1', [seat.id, sha(code)]);
+          out.push({ ...seat, code });
+        }
+        await audit(q, eid, user.name, 'Invitation links replaced', `${out.length} unclaimed seats`);
+        return out;
+      });
+      return { invites };
     },
 
     async open(user, eid) {
-      const { election } = await owned(eid, user, { draft: true });
-      const candidates = await db.query('select name from candidates where election_id = $1 order by position', [eid]);
-      const seats = await db.query('select address, user_id from voters where election_id = $1 order by id', [eid]);
-      if (candidates.length < 2) fail(409, CONTRACT_MESSAGES.NeedTwoCandidates);
-      if (!seats.length) fail(409, CONTRACT_MESSAGES.NoVoters);
-      const sender = election.admin_address;
-      await transact(eid, [
-        { sender, method: 'constructor', args: [election.title] },
-        ...candidates.map((c) => ({ sender, method: 'addCandidate', args: [c.name] })),
-        { sender, method: 'registerVoters', args: [seats.map((s) => s.address)] },
-        { sender, method: 'open', args: [election.duration_seconds] },
-      ], async (q, added) => {
-        const at = added.at(-1).time;
-        await q('update elections set opened_at = $2, closes_at = $3 where id = $1', [eid, at, at + election.duration_seconds]);
+      await draft(eid, user, (q, election) => openAt(q, election, now(), user.name));
+      return view(eid, user);
+    },
+
+    async schedule(user, eid, body) {
+      await owned(eid, user, { draft: true });
+      const at = Number(body.opensAt);
+      if (!Number.isInteger(at) || at < now() + 60 || at > now() + 180 * 86400) fail(400, 'Pick an opening time between one minute and 180 days from now.');
+      await draft(eid, user, async (q) => {
+        const { n: candidates } = (await q('select count(*)::int as n from candidates where election_id = $1', [eid]))[0];
+        const { n: seats } = (await q('select count(*)::int as n from voters where election_id = $1', [eid]))[0];
+        if (candidates < 2) fail(409, CONTRACT_MESSAGES.NeedTwoCandidates);
+        if (!seats) fail(409, CONTRACT_MESSAGES.NoVoters);
+        await q('update elections set scheduled_at = $2 where id = $1', [eid, at]);
+        await audit(q, eid, user.name, 'Opening scheduled', new Date(at * 1000).toISOString());
       });
-      for (const s of seats) if (s.user_id) await notify(s.user_id, eid, `Voting is open: ${election.title}`);
+      return view(eid, user);
+    },
+
+    async unschedule(user, eid) {
+      await draft(eid, user, async (q, e) => {
+        if (!e.scheduled_at) fail(409, 'No opening is scheduled.');
+        await q('update elections set scheduled_at = null where id = $1', [eid]);
+        await audit(q, eid, user.name, 'Scheduled opening cancelled');
+      });
       return view(eid, user);
     },
 
     async close(user, eid) {
-      const { election } = await owned(eid, user);
-      if (phaseOf(election) !== 'voting') fail(409, 'This election is not open.');
-      await transact(eid, [{ sender: election.admin_address, method: 'close', args: [] }],
-        (q, added) => q('update elections set closed_at = $2 where id = $1', [eid, added[0].time]));
-      const seats = await db.query('select user_id from voters where election_id = $1 and user_id is not null', [eid]);
-      for (const s of seats) await notify(s.user_id, eid, `Results are in: ${election.title}`);
+      await owned(eid, user);
+      await locked(eid, async (q, election) => {
+        if (phaseOf(election) !== 'voting') fail(409, 'This election is not open.');
+        const at = now();
+        if (election.secret) {
+          const { n } = (await q('select count(*)::int as n from voters where election_id = $1 and not voted', [eid]))[0];
+          if (n) fail(409, CONTRACT_MESSAGES.CannotCloseEarly);
+          await count(q, election, at);
+        }
+        await apply(q, eid, [{ sender: election.admin_address, method: 'close', args: [], time: at }]);
+        await q('update elections set closed_at = $2 where id = $1', [eid, at]);
+        await audit(q, eid, user.name, 'Voting closed early', 'Every seat had voted');
+        const seats = await q('select user_id from voters where election_id = $1 and user_id is not null', [eid]);
+        for (const s of seats) await q('insert into notices(user_id, election_id, text) values($1, $2, $3)', [s.user_id, eid, `Results are in: ${election.title}`]);
+      });
       return view(eid, user);
+    },
+
+    /** In-app reminder to claimed seats that have not voted. No email is sent. */
+    async remind(user, eid) {
+      const { election } = await owned(eid, user);
+      if (phaseOf(election) !== 'voting') fail(409, 'Reminders can be sent while voting is open.');
+      if (!election.secret) fail(409, 'Reminders are not available for this election.');
+      await limit(`remind:${eid}`, 3, 3600);
+      return locked(eid, async (q) => {
+        const seats = await q('select user_id from voters where election_id = $1 and not voted', [eid]);
+        const claimed = seats.filter((s) => s.user_id);
+        for (const s of claimed) await q('insert into notices(user_id, election_id, text) values($1, $2, $3)', [s.user_id, eid, `Reminder: your ballot in ${election.title} has not been cast`]);
+        await audit(q, eid, user.name, 'Reminder sent', `${claimed.length} voters`);
+        return { reminded: claimed.length, unclaimed: seats.length - claimed.length };
+      });
+    },
+
+    /** A new draft with the same ballot, rules and register, for the next round. */
+    async duplicate(user, eid) {
+      const { election } = await owned(eid, user);
+      await limit(`create:${user.id}`, 30, 3600);
+      return db.tx(async (q) => {
+        const copy = await insertElection(q, user, {
+          title: `${election.title.slice(0, 113)} (copy)`, description: election.description,
+          durationSeconds: election.duration_seconds, quorum: election.quorum, abstain: election.abstain,
+        });
+        const candidates = await q('select position, name, statement from candidates where election_id = $1 order by position', [eid]);
+        for (const c of candidates) await q('insert into candidates(id, election_id, position, name, statement) values($1,$2,$3,$4,$5)', [id(), copy, c.position, c.name, c.statement]);
+        const seats = await q('select label, email from voters where election_id = $1 order by label, id', [eid]);
+        const invites = [];
+        for (const s of seats) invites.push(await addSeat(q, copy, s.label, s.email));
+        return { id: copy, invites };
+      });
+    },
+
+    async auditLog(user, eid) {
+      await owned(eid, user);
+      return db.query('select id, actor, action, detail, created_at as "at" from audit where election_id = $1 order by id desc limit 500', [eid]);
     },
 
     async vote(user, eid, body) {
@@ -427,52 +681,85 @@ export function createService(db) {
       if (!seat) fail(403, CONTRACT_MESSAGES.NotRegistered);
       if (!election.opened_at) fail(409, 'Voting has not opened yet.');
       const candidates = await db.query('select id from candidates where election_id = $1 order by position', [eid]);
-      const index = candidates.findIndex((c) => c.id === body.candidateId);
+      const index = election.abstain && body.candidateId === 'abstain' ? candidates.length : candidates.findIndex((c) => c.id === body.candidateId);
       if (index < 0) fail(400, CONTRACT_MESSAGES.UnknownCandidate);
-      const [entry] = await transact(eid, [{ sender: seat.address, method: 'vote', args: [index] }]);
-      await notify(election.owner_id, eid, `A ballot was cast in ${election.title}`);
-      return { receipt: entry.hash, position: entry.seq };
+      return locked(eid, async (q, fresh) => {
+        if (phaseOf(fresh) !== 'voting') fail(409, CONTRACT_MESSAGES.WrongPhase);
+        if (!fresh.secret) {
+          const [entry] = await apply(q, eid, [{ sender: seat.address, method: 'vote', args: [index], time: now() }]);
+          return { receipt: entry.hash };
+        }
+        // Marking the seat and filling the paper happen together or not at all.
+        const [mine] = await q('update voters set voted = true where id = $1 and user_id = $2 and not voted returning id', [seat.id, user.id]);
+        if (!mine) fail(409, CONTRACT_MESSAGES.AlreadyVoted);
+        const [paper] = await q(
+          `update ballots set choice = $2 where election_id = $1 and choice is null and address =
+             (select address from ballots where election_id = $1 and choice is null order by random() limit 1)
+           returning address`, [eid, index]);
+        if (!paper) fail(409, CONTRACT_MESSAGES.AlreadyVoted);
+        // Rewrite every paper in the same transaction, so the row versions Postgres keeps
+        // cannot be matched to the seat that was just marked.
+        await q('update ballots set choice = choice where election_id = $1', [eid]);
+        return { receipt: paper.address };
+      });
     },
 
     async invite(code, user) {
-      const row = await one(
-        `select v.label, v.user_id, e.id, e.title, e.description, e.opened_at, e.closes_at, e.closed_at
-         from voters v join elections e on e.id = v.election_id where v.invite_hash = $1`, [sha(String(code))]);
-      if (!row) fail(404, 'This invitation link is not valid. Ask the organiser for a new one.');
-      return { electionId: row.id, title: row.title, description: row.description, seat: row.label, phase: phaseOf(row), claimed: !!row.user_id, mine: !!user && row.user_id === user.id };
+      const found = await one('select id, election_id, label, email, user_id from voters where invite_hash = $1', [sha(String(code))]);
+      if (!found) fail(404, 'This invitation link is not valid. Ask the organiser for a new one.');
+      const e = await find(found.election_id);
+      return {
+        electionId: e.id, title: e.title, description: e.description, seat: found.label, phase: phaseOf(e),
+        claimed: !!found.user_id, mine: !!user && found.user_id === user.id,
+        emailHint: found.email ? maskEmail(found.email) : null,
+        wrongAccount: !!(found.email && user && found.email !== user.email),
+      };
     },
 
     async claim(user, code) {
       const info = await this.invite(code, user);
       if (info.mine) return { electionId: info.electionId };
       if (info.claimed) fail(409, 'This invitation has already been used.');
+      if (info.wrongAccount) fail(403, `This seat is reserved for ${info.emailHint}. Sign in with that email.`);
+      const election = await one('select owner_id, title from elections where id = $1', [info.electionId]);
       try {
-        const row = await one('update voters set user_id = $2, claimed_at = now() where invite_hash = $1 and user_id is null returning election_id', [sha(String(code)), user.id]);
-        if (!row) fail(409, 'This invitation has already been used.');
+        await locked(info.electionId, async (q) => {
+          const [row] = await q('update voters set user_id = $2, claimed_at = now() where invite_hash = $1 and user_id is null returning id', [sha(String(code)), user.id]);
+          if (!row) fail(409, 'This invitation has already been used.');
+          await audit(q, info.electionId, user.name, 'Seat claimed', info.seat);
+        });
       } catch (error) {
         if (error.code === '23505') fail(409, 'You already hold a seat in this election.');
         throw error;
       }
-      const election = await one('select owner_id, title from elections where id = $1', [info.electionId]);
       await notify(election.owner_id, info.electionId, `${user.name} claimed the seat "${info.seat}" in ${election.title}`);
       return { electionId: info.electionId };
     },
 
     /** Public record, released only after close so no running tally can leak. */
     async publicRecord(eid) {
-      const election = await one('select id, title, description, opened_at, closes_at, closed_at from elections where id = $1', [eid]);
+      const election = await find(eid);
       if (!election) fail(404, 'No election with that reference.');
       if (phaseOf(election) !== 'closed') fail(403, 'The ledger is published when voting closes.');
-      return { id: eid, title: election.title, description: election.description, closesAt: Number(election.closes_at), ledger: await ledgerRows(eid) };
+      const ledger = await ledgerRows(eid);
+      const owner = await one('select name from users where id = $1', [election.owner_id]);
+      return {
+        id: eid, title: election.title, description: election.description, organiser: owner?.name ?? '',
+        opensAt: Number(election.opened_at), closesAt: Number(election.closed_at ?? election.closes_at),
+        secret: election.secret, abstain: election.abstain, quorum: election.quorum,
+        results: await outcome(election, ledger), ledger,
+      };
     },
 
     async receipt(hash) {
-      if (!/^0x[0-9a-f]{64}$/.test(hash)) fail(400, 'A receipt is 0x followed by 64 characters.');
+      const paper = /^0x[0-9a-f]{40}$/.test(hash);
+      if (!paper && !/^0x[0-9a-f]{64}$/.test(hash)) fail(400, 'A receipt is 0x followed by 40 characters.');
       const row = await one(
-        `select l.election_id, l.seq, l.time, l.method, e.title, e.opened_at, e.closes_at, e.closed_at
-         from ledger l join elections e on e.id = l.election_id where l.hash = $1`, [hash]);
-      if (!row || row.method !== 'vote') fail(404, 'No ballot with that receipt is in any ledger.');
-      return { electionId: row.election_id, title: row.title, position: row.seq, time: Number(row.time), phase: phaseOf(row) };
+        paper ? 'select election_id from ballots where address = $1 and choice is not null'
+          : "select election_id from ledger where hash = $1 and method = 'vote'", [hash]);
+      if (!row) fail(404, 'No ballot with that receipt has been cast.');
+      const e = await find(row.election_id);
+      return { electionId: e.id, title: e.title, phase: phaseOf(e) };
     },
 
     notices: (user) => db.query('select id, election_id as "electionId", text, is_read as read, created_at as "createdAt" from notices where user_id = $1 order by id desc limit 40', [user.id]),

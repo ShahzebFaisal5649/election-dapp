@@ -35,6 +35,7 @@ const routes = [
   [/^security$/, site.security],
   [/^verify(?:\/([\w-]+))?$/, site.verify],
   [/^contract$/, site.contractLab],
+  [/^results\/([\w-]+)$/, site.publicResults],
   [/^signin$/, site.signIn],
   [/^signup$/, site.signUp],
   [/^join\/([\w-]+)$/, site.join],
@@ -74,6 +75,7 @@ export async function render({ keepScroll } = {}) {
   old.splice(0).forEach((fn) => fn());
   if (mine !== turn) { fresh.splice(0).forEach((fn) => fn()); return; }
   const swap = () => {
+    document.body.classList.remove('print-slips');
     root.replaceChildren(node);
     animate(root);
     scrollTo(0, keepScroll ? y : 0);
@@ -102,7 +104,7 @@ export async function signOut() {
 function palette() {
   if (document.querySelector('dialog.palette')) return;
   const items = [
-    ['Home', ''], ['Verify a ballot or result', 'verify'], ['Contract workbench', 'contract'], ['Security and method', 'security'],
+    ['Home', ''], ['Verify a ballot or result', 'verify'], ['Contract workbench', 'contract'], ['Secrecy and method', 'security'],
     ...(session.user
       ? [['Dashboard', 'app'], ['Elections', 'app/elections'], ['New election', 'app/new'], ['Activity', 'app/activity'], ['Settings', 'app/settings']]
       : [['Sign in', 'signin'], ['Create account', 'signup']]),

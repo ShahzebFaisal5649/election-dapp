@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ballotline documentation</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.5 'Segoe UI', system-ui, sans-serif; color: #1c1f25; margin: 0; }
+  h1, h2, h3 { font-family: 'Zilla Slab', 'Rockwell', Georgia, serif; line-height: 1.2; }
+  h1 { font-size: 34pt; color: #6e1423; margin: 0 0 6pt; }
+  h2 { font-size: 17pt; color: #6e1423; border-bottom: 2pt solid #2f6690; padding-bottom: 3pt; margin: 18pt 0 8pt; break-after: avoid; }
+  h3 { font-size: 12.5pt; margin: 12pt 0 4pt; break-after: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 6pt 0; font-size: 9.5pt; }
+  th, td { border-bottom: .6pt solid #ced3da; text-align: left; padding: 4pt 6pt; vertical-align: top; }
+  th { background: #eef0f2; }
+  tr, figure { break-inside: avoid; }
+  code, pre { font-family: Consolas, monospace; font-size: 9pt; }
+  pre { background: #eef0f2; padding: 8pt; border-left: 3pt solid #2f6690; white-space: pre-wrap; }
+  figure { margin: 8pt 0; } figure img { width: 100%; border: .6pt solid #ced3da; } figcaption { font-size: 9pt; color: #535b67; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8pt; }
+</style>
+</head>
+<body>
+<h1>Ballotline</h1>
+<p>Secret-ballot elections for boards, clubs, committees and classrooms, counted by a Solidity contract. Repository: election-dapp.</p>
+<figure><img src="screens/home.jpg" alt="Home page"><figcaption>Home page.</figcaption></figure>
+
+<h2>1. Overview</h2>
+<p>An organiser drafts a ballot, issues one seat per voter, opens the poll (at once or on a schedule) and, after it closes, publishes the result with a ledger anyone can replay. The service runs <code>Election.sol</code> in an in-process Ethereum virtual machine and stores the accepted calls in Postgres. It is not a public blockchain.</p>
+
+<h2>2. Features by role</h2>
+<table>
+<tr><th>Role</th><th>What they can do</th></tr>
+<tr><td>Organiser</td><td>Draft elections with candidates and statements, abstention and quorum; add voters by hand or CSV; lock a seat to an email; download or print invitations; reissue links; schedule or open; see turnout and who has voted; send in-app reminders; close early once every seat has voted; export the register, results and activity log; duplicate; delete when not open.</td></tr>
+<tr><td>Voter</td><td>Claim a seat from a link; mark, review and cast one secret ballot; keep a receipt; see the result after close.</td></tr>
+<tr><td>Anyone</td><td>Read the declaration of a closed election from its link, download the ledger, replay it, look up a receipt, try the contract in the workbench.</td></tr>
+</table>
+<figure><img src="screens/dashboard.jpg" alt="Organiser dashboard"><figcaption>Organiser dashboard.</figcaption></figure>
+<figure><img src="screens/register.jpg" alt="The register in 3D"><figcaption>The register: one chair per seat, coloured by whether it is unclaimed, claimed or has voted.</figcaption></figure>
+<figure><img src="screens/voters.jpg" alt="Voter register"><figcaption>Voter register. It shows who has voted, never what.</figcaption></figure>
+<figure><img src="screens/ballot.jpg" alt="Ballot paper"><figcaption>A voter's ballot paper.</figcaption></figure>
+<figure><img src="screens/results.jpg" alt="Results"><figcaption>Results: ballots stacked per candidate, turnout and quorum.</figcaption></figure>
+<figure><img src="screens/declaration.jpg" alt="Declaration of result"><figcaption>Public declaration of result.</figcaption></figure>
+
+<h2>3. Architecture</h2>
+<pre>Browser (static files in web/, hash routes, three.js)
+   |  JSON over fetch, session cookie
+api/index.js (one Vercel function)  =  scripts/dev-server.js locally
+   |  server/http.js      routes, CSRF checks, rate limits
+   |  server/service.js   accounts, permissions, secrecy, scheduling
+   |  server/engine.js    Election.sol in @ethereumjs/evm, hash-chained ledger
+Postgres, schema "ballot" (PGlite locally and in tests)</pre>
+<p><code>server/engine.js</code> is also bundled for the browser, so ledger verification and the workbench use the same code as the server.</p>
+
+<h3>Secrecy design</h3>
+<table>
+<tr><th>Stage</th><th>What happens</th></tr>
+<tr><td>Open</td><td>One blank paper per seat is created with a random address. Those addresses, not the seats, form the contract's register.</td></tr>
+<tr><td>Cast</td><td>Under a row lock on the election, the seat is marked voted and a random blank paper receives the choice. Every paper of the election is rewritten so Postgres row versions do not match the seat. The paper's address is returned once as the receipt and is not stored against the account.</td></tr>
+<tr><td>Close</td><td>Filled papers are run through the contract in address order, all with the same time.</td></tr>
+<tr><td>After</td><td>The ledger, tally and declaration become public.</td></tr>
+</table>
+<p>Double voting is refused twice: by the seat's voted flag, updated atomically, and by the contract, which accepts one ballot per paper address.</p>
+
+<h2>4. Data model</h2>
+<table>
+<tr><th>Table</th><th>Holds</th></tr>
+<tr><td>users, sessions</td><td>Name, email, salted scrypt hash; hashed session tokens with expiry.</td></tr>
+<tr><td>elections</td><td>Owner, title, rules (duration, quorum, abstain), schedule, open and close times, secret and counted flags.</td></tr>
+<tr><td>candidates</td><td>Name, statement, order.</td></tr>
+<tr><td>voters</td><td>One row per seat: label, optional email, hashed invitation code, claiming account, voted flag.</td></tr>
+<tr><td>ballots</td><td>Election, paper address, choice. No seat, account or time.</td></tr>
+<tr><td>ledger</td><td>Accepted contract calls with sender, arguments, time, previous hash and hash.</td></tr>
+<tr><td>audit, notices, rate_limits</td><td>Setup actions (never ballots); in-app notices; attempt counters.</td></tr>
+</table>
+
+<h2>5. API</h2>
+<p>All paths are under <code>/api/</code>. Writes need <code>Content-Type: application/json</code> and a same-site origin.</p>
+<table>
+<tr><th>Method and path</th><th>Who</th></tr>
+<tr><td>POST auth/register, auth/login, auth/logout</td><td>Anyone</td></tr>
+<tr><td>POST auth/logout-all; GET, PATCH, DELETE me</td><td>Signed in (GET me answers anyone)</td></tr>
+<tr><td>GET elections; POST elections, elections/example</td><td>Signed in</td></tr>
+<tr><td>GET elections/:id</td><td>Organiser or seated voter</td></tr>
+<tr><td>PATCH, DELETE elections/:id</td><td>Organiser</td></tr>
+<tr><td>POST elections/:id/candidates; DELETE .../candidates/:id</td><td>Organiser, draft only</td></tr>
+<tr><td>POST elections/:id/voters, .../voters/me; DELETE .../voters/:id</td><td>Organiser, draft only</td></tr>
+<tr><td>POST elections/:id/voters/reissue, .../voters/:id/reissue</td><td>Organiser, unused seats</td></tr>
+<tr><td>POST elections/:id/open, .../schedule; DELETE .../schedule</td><td>Organiser, draft only</td></tr>
+<tr><td>POST elections/:id/close, .../remind</td><td>Organiser, while open</td></tr>
+<tr><td>POST elections/:id/duplicate; GET .../audit</td><td>Organiser</td></tr>
+<tr><td>POST elections/:id/vote</td><td>Seated voter, once</td></tr>
+<tr><td>GET invites/:code; POST invites/:code/claim</td><td>Anyone to read; signed in to claim</td></tr>
+<tr><td>GET public/:id</td><td>Anyone, after close</td></tr>
+<tr><td>GET receipts/:receipt</td><td>Anyone with the receipt; never returns the choice</td></tr>
+<tr><td>GET notices; POST notices/read</td><td>Signed in, own only</td></tr>
+</table>
+
+<h2>6. Setup</h2>
+<pre>npm install
+npm run dev      # http://localhost:4900, data in .pgdata/
+npm test         # contract and API tests
+npm run build    # recompile the contract and rebuild the browser bundles</pre>
+<p>Production needs <code>DATABASE_URL</code>. Tables are created, or upgraded from the first release, on the first request.</p>
+
+<h2>7. Quality checks</h2>
+<p>Run on 29 December 2026 on Windows, Node 24, Playwright headless Chromium.</p>
+<table>
+<tr><th>Check</th><th>Result</th></tr>
+<tr><td>Contract tests (Hardhat)</td><td>8 of 8 pass</td></tr>
+<tr><td>API tests on PGlite, and again on PostgreSQL 16</td><td>16 of 16 pass on each</td></tr>
+<tr><td>Upgrade of a database made by the first release, run twice (PostgreSQL 16)</td><td>Existing rows kept, all tables in the ballot schema, none in public</td></tr>
+<tr><td>Pages at 1280 px and 390 px</td><td>No sideways scroll, no console errors</td></tr>
+<tr><td>Browser flow: sign up, build, import, claim, vote, verify, close, declare, duplicate</td><td>Pass</td></tr>
+<tr><td>Reduced motion; WebGL unavailable</td><td>Scene holds still; fallback text and tables shown</td></tr>
+<tr><td>Production dependency audit (npm audit)</td><td>No known vulnerabilities reported</td></tr>
+</table>
+
+<h3>Issues found and fixed</h3>
+<table>
+<tr><th>Issue</th><th>Fix</th></tr>
+<tr><td>An organiser could match each voter to their choice by watching which seat turned to voted and then reading the published ledger, which listed ballots in casting order with times.</td><td>Secret ballot design in section 3.</td></tr>
+<tr><td>Each account's ledger address was stored beside the seat, so the database linked people to choices.</td><td>Papers are not linked to seats.</td></tr>
+<tr><td>The organiser got a notice for every ballot, which helped time votes.</td><td>Removed.</td></tr>
+<tr><td>20 requests per 10 minutes per network address covered registration and invitations, which would block an organisation behind one address.</td><td>Separate limits: 20 sign-in attempts, 120 registrations, 600 invitation requests.</td></tr>
+<tr><td>A forged x-real-ip header avoided rate limits outside Vercel.</td><td>Header trusted only on Vercel.</td></tr>
+<tr><td>A request with <code>Origin: null</code> caused a server error.</td><td>Refused with 403.</td></tr>
+<tr><td>A voter list with one bad row was partly saved.</td><td>The whole list is checked, then written in one transaction.</td></tr>
+<tr><td>Adding a candidate or seat could race with opening.</td><td>Draft changes and opening share a row lock.</td></tr>
+<tr><td>A seat freed by account deletion after voting could be given a new link.</td><td>A used seat cannot be reissued.</td></tr>
+<tr><td>Some routes validated input before checking permission.</td><td>Permission is checked first.</td></tr>
+</table>
+
+<h2>8. Known limits</h2>
+<ul>
+<li>The operator of the service and database is trusted. Before the count they could add or alter papers; database internals, logs or backups could let them correlate votes as they arrive.</li>
+<li>A receipt reveals how its paper was marked. No protection against coercion or vote buying. Not for public office.</li>
+<li>Very small or unanimous elections reveal choices through the result.</li>
+<li>Email addresses are not verified, so an email lock stops mistakes and forwarding, not someone who registers that address first. No email is sent.</li>
+<li>The organiser could claim an unused seat; the register and log show which account did.</li>
+<li>Quorum and abstention are applied by the service to the contract's totals, not enforced inside the contract.</li>
+<li>No password reset. No background worker: a schedule takes effect on the next request, dated to its time.</li>
+<li>At most 200 seats and 20 choices. No independent security audit.</li>
+<li>Not tested on physical phones, Safari or Firefox, or with a screen reader.</li>
+</ul>
+</body>
+</html>

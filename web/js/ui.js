@@ -127,8 +127,30 @@ export async function copy(text, what = 'Copied') {
   }
 }
 
-export function download(name, text) {
-  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: name });
+export function download(name, text, type = 'text/plain') {
+  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/** A quoted CSV field that a spreadsheet will not run as a formula. */
+export const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""').replace(/^([=+\-@\t\r])/, "'$1")}"`;
+export const csv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
+
+// A secret ballot's receipt is not stored on the server, so this browser keeps a copy.
+const RECEIPTS = 'ballotline.receipts';
+const memory = new Map();
+const readReceipts = () => { try { return JSON.parse(localStorage.getItem(RECEIPTS) || '{}'); } catch { return {}; } };
+export const receiptFor = (userId, electionId) => memory.get(`${userId}:${electionId}`) ?? readReceipts()[`${userId}:${electionId}`] ?? null;
+export function keepReceipt(userId, electionId, receipt) {
+  const key = `${userId}:${electionId}`;
+  if (receipt) memory.set(key, receipt); else memory.delete(key);
+  try {
+    const all = readReceipts();
+    if (receipt) all[key] = receipt; else delete all[key];
+    localStorage.setItem(RECEIPTS, JSON.stringify(all));
+    return true;
+  } catch {
+    return false;
+  }
 }

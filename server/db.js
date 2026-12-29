@@ -33,6 +33,26 @@ create table if not exists notices(
   election_id text references elections(id) on delete cascade, text text not null,
   is_read boolean not null default false, created_at timestamptz not null default now());
 create table if not exists rate_limits(key text primary key, hits int not null, resets_at bigint not null);
+
+-- Added for secret ballots, quorum, abstention, scheduling and email-locked seats.
+-- "if not exists" keeps this safe to run against a database created by the first release.
+alter table elections add column if not exists secret boolean not null default false;
+alter table elections add column if not exists quorum int not null default 0;
+alter table elections add column if not exists abstain boolean not null default false;
+alter table elections add column if not exists scheduled_at bigint;
+alter table elections add column if not exists finalised boolean not null default false;
+alter table voters add column if not exists email text;
+alter table voters add column if not exists voted boolean not null default false;
+-- One row per ballot paper, created at opening. Nothing here refers to a seat or a person,
+-- and there is no timestamp: who voted is on voters, what was chosen is only here.
+create table if not exists ballots(
+  election_id text not null references elections(id) on delete cascade,
+  address text not null, choice int, primary key(election_id, address));
+create table if not exists audit(
+  id serial primary key, election_id text not null references elections(id) on delete cascade,
+  actor text not null, action text not null, detail text not null default '',
+  created_at timestamptz not null default now());
+create index if not exists ledger_hash on ballot.ledger(hash);
 `;
 
 export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } = {}) {
@@ -75,6 +95,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, dataDir } =
       close: () => lite.close(),
     };
   }
-  await db.exec(qualify(SCHEMA));
+  // Altering a table takes an exclusive lock even when there is nothing to add, which
+  // could collide with votes on another instance, so an up to date schema is left alone.
+  const current = await db.query(
+    "select 1 as x from information_schema.columns where table_schema = 'ballot' and table_name = 'voters' and column_name = 'voted'");
+  if (!current.length) await db.exec(qualify(SCHEMA));
   return db;
 }

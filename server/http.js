@@ -37,7 +37,13 @@ const ROUTES = [
   ['POST', 'elections/:id/voters/me', true, (s, c) => s.addSelf(c.user, c.p.id)],
   ['DELETE', 'elections/:id/voters/:sub', true, (s, c) => s.removeVoter(c.user, c.p.id, c.p.sub)],
   ['POST', 'elections/:id/voters/:sub/reissue', true, (s, c) => s.reissue(c.user, c.p.id, c.p.sub)],
+  ['POST', 'elections/:id/voters/reissue', true, (s, c) => s.reissueAll(c.user, c.p.id)],
   ['POST', 'elections/:id/open', true, (s, c) => s.open(c.user, c.p.id)],
+  ['POST', 'elections/:id/schedule', true, (s, c) => s.schedule(c.user, c.p.id, c.body)],
+  ['DELETE', 'elections/:id/schedule', true, (s, c) => s.unschedule(c.user, c.p.id)],
+  ['POST', 'elections/:id/remind', true, (s, c) => s.remind(c.user, c.p.id)],
+  ['POST', 'elections/:id/duplicate', true, (s, c) => s.duplicate(c.user, c.p.id)],
+  ['GET', 'elections/:id/audit', true, (s, c) => s.auditLog(c.user, c.p.id)],
   ['POST', 'elections/:id/close', true, (s, c) => s.close(c.user, c.p.id)],
   ['POST', 'elections/:id/vote', true, (s, c) => s.vote(c.user, c.p.id, c.body)],
   ['GET', 'invites/:id', false, (s, c) => s.invite(c.p.id, c.user)],
@@ -71,6 +77,12 @@ async function readBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString() || '{}');
 }
 
+// "Origin: null" and other junk must be refused, not crash URL parsing.
+const hostOf = (origin) => { try { return new URL(origin).host; } catch { return null; } };
+
+// Whole organisations vote from behind one address, so only password guessing is kept tight.
+const LIMITS = [[/^auth\/login/, 20], [/^auth\/register/, 120], [/^invites/, 600]];
+
 const cookie = (token, req) => {
   const secure = req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL ? '; Secure' : '';
   return `session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${token ? SESSION_DAYS * 86400 : 0}${secure}`;
@@ -91,7 +103,7 @@ export async function handle(req, res, path) {
       // Cross-site forms cannot send this content type without a CORS preflight.
       if (!String(req.headers['content-type']).startsWith('application/json')) throw new HttpError(415, 'Send JSON.');
       const origin = req.headers.origin;
-      if (origin && new URL(origin).host !== req.headers.host) throw new HttpError(403, 'Cross-site request refused.');
+      if (origin && hostOf(origin) !== req.headers.host) throw new HttpError(403, 'Cross-site request refused.');
       body = await readBody(req);
       if (!body || typeof body !== 'object') throw new HttpError(400, 'Send a JSON object.');
     }
@@ -99,8 +111,10 @@ export async function handle(req, res, path) {
     const token = /(?:^|;\s*)session=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
     const user = await s.userForToken(token);
     if (route.auth && !user) throw new HttpError(401, 'Sign in to continue.');
-    const ip = String(req.headers['x-real-ip'] ?? req.socket?.remoteAddress ?? 'unknown');
-    if (/^(auth\/(register|login)|invites)/.test(route.pattern)) await s.limit(`${route.pattern}:${ip}`, 20, 600);
+    // x-real-ip is set by Vercel; anywhere else a client could forge it to dodge the limits.
+    const ip = String((process.env.VERCEL && req.headers['x-real-ip']) || req.socket?.remoteAddress || 'unknown');
+    const max = LIMITS.find(([re]) => re.test(route.pattern))?.[1];
+    if (max) await s.limit(`${route.pattern}:${ip}`, max, 600);
     if (req.method !== 'GET') await s.limit(`write:${ip}`, 240, 60);
     let out = await route.run(s, { body, token, user, p: route.p });
     if (out?.token) {
