@@ -137,6 +137,12 @@ export function download(name, text, type = 'text/plain') {
 export const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""').replace(/^([=+\-@\t\r])/, "'$1")}"`;
 export const csv = (rows) => rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 
+// Shown wherever someone decides to rely on an election: the service is trusted, not a public chain.
+export const trustNote = (extra = '') => h('p', { class: `notice trust ${extra}`.trim() },
+  h('b', null, 'This is not a public blockchain. '),
+  'The count runs on our server, so ballot secrecy and the result depend on trusting whoever runs this service and its database. ',
+  h('a', { href: '#/security' }, 'What that means'), '.');
+
 // A secret ballot's receipt is not stored on the server, so this browser keeps a copy.
 const RECEIPTS = 'ballotline.receipts';
 const memory = new Map();

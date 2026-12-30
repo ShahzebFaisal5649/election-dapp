@@ -1,5 +1,5 @@
 // Public pages: landing, method, verification, public result, contract workbench, sign in, invitations.
-import { h, api, form, field, toast, when, copy, download } from './ui.js';
+import { h, api, form, field, toast, when, copy, download, trustNote } from './ui.js';
 import { session, go, scene, openPalette } from './app.js';
 
 export const mark = () => h('a', { class: 'mark', href: '#/' }, h('img', { src: '/favicon.svg', alt: '', width: 30, height: 30 }), h('span', null, 'Ballotline'));
@@ -76,6 +76,7 @@ export async function publicResults(id) {
       h('footer', null,
         h('p', null, 'Ledger head ', h('code', null, head)),
         h('p', { class: 'muted' }, `${record.ledger.length} entries, executed by Election.sol. ${record.secret ? 'Ballots are listed without names, times or casting order.' : 'This election predates secret ballots; its ledger lists ballots in casting order.'} Anyone can replay it from the Verify page.`),
+        h('p', { class: 'muted' }, 'Counted by this service, not on a public blockchain. The result depends on trusting whoever runs it.'),
         h('div', { class: 'sign' }, h('span', null, 'Returning officer'), h('span', null, 'Date')))),
     h('div', { class: 'actions center' },
       h('button', { class: 'btn', type: 'button', onclick: () => print() }, 'Print or save as PDF'),
@@ -96,6 +97,7 @@ export function landing() {
         h('div', { class: 'actions' },
           h('a', { class: 'btn', href: start }, 'Start an election'),
           h('a', { class: 'btn line', href: '#/verify' }, 'Check a receipt')),
+        trustNote(),
         session.offline && h('p', { class: 'notice' }, session.offline))),
     h('section', { class: 'stages' },
       h('h2', { 'data-reveal': true }, 'An election in four stages'),
@@ -328,6 +330,7 @@ export async function join(code) {
     h('p', { class: 'overline' }, 'You are invited to vote'),
     h('h1', null, info.title),
     info.description && h('p', null, info.description),
+    trustNote(),
     h('p', { class: 'seat' }, 'Seat: ', h('b', null, info.seat)),
     info.emailHint && !info.mine && !info.claimed && h('p', { class: 'muted' }, `This seat is reserved for ${info.emailHint}.`),
     info.mine ? h('a', { class: 'btn', href: `#/app/e/${info.electionId}` }, 'Go to your ballot')

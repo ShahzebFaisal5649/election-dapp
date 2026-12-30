@@ -25,6 +25,7 @@ a { color: var(--steel-deep); text-underline-offset: 3px; }
 .error { color: #9b1c1c; font-weight: 600; }
 .error:empty { display: none; }
 .notice { border-left: 6px solid var(--maroon); background: var(--paper); padding: .8rem 1rem; margin-top: 1rem; }
+.notice.trust { margin-bottom: 1rem; }
 
 /* Buttons: square blocks standing on a thick lower edge, pressed flat on click. */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; min-height: 46px; padding: .6rem 1.35rem; border: 0; border-bottom: 4px solid var(--maroon-deep); border-radius: 2px; background: var(--maroon); color: #fff; font: 700 1.05rem var(--serif); text-decoration: none; cursor: pointer; transition: transform .12s var(--ease), border-width .12s var(--ease), background .2s; }

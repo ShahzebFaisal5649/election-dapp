@@ -1,5 +1,5 @@
 // Signed-in screens: dashboard, elections, one election, activity, settings.
-import { h, api, form, field, toast, ring, countdown, when, copy, download, csv, receiptFor, keepReceipt } from './ui.js';
+import { h, api, form, field, toast, ring, countdown, when, copy, download, csv, receiptFor, keepReceipt, trustNote } from './ui.js';
 import { session, go, render, scene, signOut, openPalette, onLeave } from './app.js';
 import { mark, threeD, resultBody } from './site.js';
 
@@ -135,6 +135,7 @@ export async function create() {
   return shell('app/new', 'New election', null,
     h('div', { class: 'card narrow-card' },
       h('p', { class: 'muted' }, 'Start with the rules. Candidates and voters come next, and everything stays editable until voting opens.'),
+      trustNote(),
       form({}, details(), 'Create draft', async (v) => {
         const { id } = await api('elections', 'POST', read(v));
         go(`app/e/${id}/candidates`);
@@ -425,8 +426,8 @@ function ballot(e) {
   paper.append(h('p', { class: 'paper-head' }, h('span', null, 'Ballot paper'), h('span', null, `Seat ${e.you.seat}`)), h('h2', null, e.title),
     h('fieldset', null, h('legend', null, 'Mark one box only'),
       options.map((c) => h('label', null, h('span', null, h('b', null, c.name), c.statement && h('small', null, c.statement)), h('input', { type: 'radio', name: 'c', value: c.id, onchange: () => { error.textContent = ''; } })))),
-    error, review, h('small', { class: 'muted' }, 'Secret ballot: your choice is stored on a paper that carries no name, seat or time.'));
-  if (!e.secret) paper.querySelector('small.muted:last-child').textContent = 'This election was opened before secret ballots: your choice is recorded against a pseudonymous address.';
+    error, review, h('small', { class: 'muted' }, 'Secret ballot: your choice is stored on a paper that carries no name, seat or time. Whoever runs this service is trusted with it: this is not a public blockchain.'));
+  if (!e.secret) paper.querySelector('small.muted:last-child').textContent = 'This election was opened before secret ballots: your choice is recorded against a pseudonymous address. The count runs on this service, not on a public blockchain.';
   side.append(paper, confirm);
   return wrap;
 }
